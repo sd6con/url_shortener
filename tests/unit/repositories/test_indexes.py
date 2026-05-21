@@ -1,0 +1,141 @@
+"""Unit tests for ensure_indexes."""
+
+from __future__ import annotations
+
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from pymongo.errors import CollectionInvalid, OperationFailure
+
+
+class TestEnsureIndexes:
+    @pytest.mark.asyncio
+    async def test_ensure_indexes_calls_create_index(self):
+        from repositories.indexes import ensure_indexes
+
+        # Build a mock db with mock collections
+        db = MagicMock()
+        users_col = AsyncMock()
+        urls_v2_col = AsyncMock()
+        clicks_col = AsyncMock()
+        api_keys_col = AsyncMock()
+        tokens_col = AsyncMock()
+
+        app_grants_col = AsyncMock()
+        feature_flags_col = AsyncMock()
+        custom_domains_col = AsyncMock()
+
+        db.__getitem__ = lambda self, name: {
+            "users": users_col,
+            "urlsV2": urls_v2_col,
+            "clicks": clicks_col,
+            "api-keys": api_keys_col,
+            "verification-tokens": tokens_col,
+            "app-grants": app_grants_col,
+            "feature_flags": feature_flags_col,
+            "custom_domains": custom_domains_col,
+        }[name]
+
+        # create_collection raises CollectionInvalid when collection already exists
+        db.create_collection = AsyncMock(side_effect=CollectionInvalid("clicks"))
+
+        await ensure_indexes(db)
+
+        # Check a few critical indexes
+        users_col.create_index.assert_any_await([("email", 1)], unique=True)
+        # Per-domain alias namespace via compound unique. The legacy
+        # ``alias_1`` global unique is dropped (see test below).
+        urls_v2_col.create_index.assert_any_await(
+            [("domain", 1), ("alias", 1)], unique=True
+        )
+        urls_v2_col.drop_index.assert_any_await("alias_1")
+        urls_v2_col.create_index.assert_any_await([("owner_id", 1)])
+        clicks_col.create_index.assert_any_await(
+            [("meta.url_id", 1), ("clicked_at", -1)]
+        )
+        clicks_col.create_index.assert_any_await(
+            [("meta.owner_id", 1), ("clicked_at", -1)]
+        )
+        clicks_col.create_index.assert_any_await(
+            [("meta.domain", 1), ("clicked_at", -1)], sparse=True
+        )
+        api_keys_col.create_index.assert_any_await([("token_hash", 1)], unique=True)
+        tokens_col.create_index.assert_any_await(
+            [("expires_at", 1)], expireAfterSeconds=0
+        )
+        app_grants_col.create_index.assert_any_await(
+            [("user_id", 1), ("app_id", 1)], unique=True
+        )
+        app_grants_col.create_index.assert_any_await(
+            [("user_id", 1), ("revoked_at", 1)]
+        )
+        app_grants_col.create_index.assert_any_await([("app_id", 1), ("revoked_at", 1)])
+        feature_flags_col.create_index.assert_any_await([("name", 1)], unique=True)
+        custom_domains_col.create_index.assert_any_await(
+            [("fqdn", 1)],
+            unique=True,
+            partialFilterExpression={
+                "status": {"$in": ["pending", "verifying", "active", "suspended"]}
+            },
+            name="fqdn_unique_non_revoked",
+        )
+        custom_domains_col.create_index.assert_any_await(
+            [("owner_id", 1), ("created_at", -1)]
+        )
+        custom_domains_col.create_index.assert_any_await(
+            [("status", 1), ("last_verified_at", 1)]
+        )
+
+    @pytest.mark.asyncio
+    async def test_ensure_indexes_creates_timeseries_collection(self):
+        from repositories.indexes import ensure_indexes
+
+        db = MagicMock()
+        for_col = AsyncMock()
+        db.__getitem__ = lambda self, name: for_col
+        db.create_collection = AsyncMock(return_value=None)
+
+        await ensure_indexes(db)
+
+        db.create_collection.assert_awaited_once_with(
+            "clicks",
+            timeseries={
+                "timeField": "clicked_at",
+                "metaField": "meta",
+                "granularity": "seconds",
+            },
+        )
+
+    @pytest.mark.asyncio
+    async def test_drop_alias_1_swallows_index_not_found(self):
+        # On boots after the legacy alias_1 has been dropped, drop_index
+        # raises OperationFailure code 27. Must be silently swallowed so
+        # ensure_indexes stays idempotent.
+        from repositories.indexes import ensure_indexes
+
+        db = MagicMock()
+        col = AsyncMock()
+        not_found = OperationFailure("alias_1 not found", code=27)
+        col.drop_index = AsyncMock(side_effect=not_found)
+        db.__getitem__ = lambda self, name: col
+        db.create_collection = AsyncMock(side_effect=CollectionInvalid("clicks"))
+
+        # Must not raise.
+        await ensure_indexes(db)
+        col.drop_index.assert_any_await("alias_1")
+
+    @pytest.mark.asyncio
+    async def test_drop_alias_1_propagates_other_errors(self):
+        # Any drop_index failure that ISN'T IndexNotFound must propagate —
+        # silent swallowing of e.g. permission errors would mask real bugs.
+        from repositories.indexes import ensure_indexes
+
+        db = MagicMock()
+        col = AsyncMock()
+        perm_err = OperationFailure("not authorized", code=13)  # Unauthorized
+        col.drop_index = AsyncMock(side_effect=perm_err)
+        db.__getitem__ = lambda self, name: col
+        db.create_collection = AsyncMock(side_effect=CollectionInvalid("clicks"))
+
+        with pytest.raises(OperationFailure):
+            await ensure_indexes(db)
